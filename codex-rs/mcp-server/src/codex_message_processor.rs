@@ -33,6 +33,7 @@ use codex_core::protocol::ExecApprovalRequestEvent;
 use codex_core::protocol::InputItem as CoreInputItem;
 use codex_core::protocol::Op;
 use codex_core::protocol::ReviewDecision;
+use codex_file_search as file_search;
 use codex_login::ServerOptions as LoginServerOptions;
 use codex_login::ShutdownHandle;
 use codex_login::run_login_server;
@@ -52,6 +53,9 @@ use codex_protocol::mcp_protocol::ExecArbitraryCommandResponse;
 use codex_protocol::mcp_protocol::ExecCommandApprovalParams;
 use codex_protocol::mcp_protocol::ExecCommandApprovalResponse;
 use codex_protocol::mcp_protocol::ExecOneOffCommandParams;
+use codex_protocol::mcp_protocol::FuzzyFileSearchParams;
+use codex_protocol::mcp_protocol::FuzzyFileSearchResponse;
+use codex_protocol::mcp_protocol::FuzzyFileSearchResult;
 use codex_protocol::mcp_protocol::GetUserAgentResponse;
 use codex_protocol::mcp_protocol::GetUserSavedConfigResponse;
 use codex_protocol::mcp_protocol::GitDiffToRemoteResponse;
@@ -86,12 +90,15 @@ use mcp_types::JSONRPCErrorError;
 use mcp_types::RequestId;
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::num::NonZero;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::select;
 use tokio::sync::Mutex;
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
@@ -205,6 +212,9 @@ impl CodexMessageProcessor {
             }
             ClientRequest::UserInfo { request_id } => {
                 self.get_user_info(request_id).await;
+            }
+            ClientRequest::FuzzyFileSearch { request_id, params } => {
+                self.fuzzy_file_search(request_id, params).await;
             }
             ClientRequest::ExecOneOffCommand { request_id, params } => {
                 self.exec_one_off_command(request_id, params).await;
@@ -1165,6 +1175,72 @@ impl CodexMessageProcessor {
                 self.outgoing.send_error(request_id, error).await;
             }
         }
+    }
+
+    async fn fuzzy_file_search(&self, request_id: RequestId, params: FuzzyFileSearchParams) {
+        let FuzzyFileSearchParams { query, roots } = params;
+
+        let mut files: Vec<FuzzyFileSearchResult> = Vec::new();
+        #[expect(clippy::expect_used)]
+        let limit_per_root = NonZero::new(50).expect("50 is a valid non-zero usize");
+        #[expect(clippy::expect_used)]
+        let threads = NonZero::new(2).expect("2 is a valid non-zero usize");
+        let compute_indices = true;
+
+        // TODO: offer a way to cancel outdated requests in the interface
+        let cancel_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let mut join_set = JoinSet::new();
+
+        for root in roots {
+            let search_dir = PathBuf::from(&root);
+            let query = query.clone();
+            let cancel_flag = cancel_flag.clone();
+
+            join_set.spawn(async move {
+                match file_search::run(
+                    query.as_str(),
+                    limit_per_root,
+                    &search_dir,
+                    Vec::new(),
+                    threads,
+                    cancel_flag,
+                    compute_indices,
+                ) {
+                    Ok(res) => Ok((root, res)),
+                    Err(e) => Err((root, e)),
+                }
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok((root, res))) => {
+                    for m in res.matches {
+                        let result = FuzzyFileSearchResult {
+                            root: root.clone(),
+                            path: m.path,
+                            score: m.score,
+                            indices: m.indices,
+                        };
+                        files.push(result);
+                    }
+                }
+                Ok(Err((root, e))) => {
+                    tracing::warn!("fuzzy-file-search in dir '{}' failed: {}", root, e);
+                }
+                Err(e) => {
+                    tracing::warn!("fuzzy-file-search join_next failed: {}", e);
+                }
+            }
+        }
+
+        files.sort_by(file_search::cmp_by_score_desc_then_path_asc::<
+            FuzzyFileSearchResult,
+            _,
+            _,
+        >(|f| f.score, |f| f.path.as_str()));
+        let response = FuzzyFileSearchResponse { files };
+        self.outgoing.send_response(request_id, response).await;
     }
 }
 
