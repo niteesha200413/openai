@@ -87,6 +87,8 @@ pub(crate) struct ChatComposer {
     // When true, disables paste-burst logic and inserts characters immediately.
     disable_paste_burst: bool,
     custom_prompts: Vec<CustomPrompt>,
+    next_history_override: Option<String>,
+    custom_prompts_loaded: bool,
 }
 
 /// Popup state – at most one can be visible at any time.
@@ -130,6 +132,8 @@ impl ChatComposer {
             paste_burst: PasteBurst::default(),
             disable_paste_burst: false,
             custom_prompts: Vec::new(),
+            next_history_override: None,
+            custom_prompts_loaded: false,
         };
         // Apply configuration via the setter to keep side-effects centralized.
         this.set_disable_paste_burst(disable_paste_burst);
@@ -416,8 +420,9 @@ impl ChatComposer {
                 ..
             } => {
                 if let Some(sel) = popup.selected_item() {
-                    // Prepare data while we still have access to the textarea and popup.
+                    // Capture raw input for potential history override and compute action
                     let first_line = self.textarea.text().lines().next().unwrap_or("");
+                    let raw_input = self.textarea.text().to_string();
                     let mut maybe_builtin: Option<SlashCommand> = None;
                     let mut maybe_submission: Option<String> = None;
                     match sel {
@@ -434,6 +439,10 @@ impl ChatComposer {
                             let final_text =
                                 Self::substitute_prompt_args(&template, prompt_name, &args);
                             maybe_submission = Some(final_text);
+                            // For custom prompts, record the raw input as a local history entry
+                            // and also set a one-shot override for persistent history.
+                            self.history.record_local_submission(&raw_input);
+                            self.set_next_history_override(raw_input);
                         }
                     }
 
@@ -753,6 +762,11 @@ impl ChatComposer {
                 code: KeyCode::Up | KeyCode::Down,
                 ..
             } => {
+                // Block history search for slash commands until custom prompts have loaded
+                let first_line = self.textarea.text().lines().next().unwrap_or("");
+                if first_line.starts_with('/') && !self.custom_prompts_loaded {
+                    return self.handle_input_basic(key_event);
+                }
                 if self
                     .history
                     .should_handle_navigation(self.textarea.text(), self.textarea.cursor())
@@ -837,6 +851,27 @@ impl ChatComposer {
                     return (InputResult::None, true);
                 }
                 if !text.is_empty() {
+                    // If this is a typed custom prompt like "/name ..." and prompts are loaded,
+                    // expand it immediately instead of sending the literal slash text.
+                    if text.starts_with('/') && self.custom_prompts_loaded {
+                        // Extract the command token and args
+                        let first = text.lines().next().unwrap_or("");
+                        let stripped = first.trim_start_matches('/');
+                        let mut parts = stripped.split_whitespace();
+                        let cmd_token = parts.next().unwrap_or("");
+                        let args: Vec<String> = parts.map(|s| s.to_string()).collect();
+                        if let Some(prompt) =
+                            self.custom_prompts.iter().find(|p| p.name == cmd_token)
+                        {
+                            let final_text =
+                                Self::substitute_prompt_args(&prompt.content, cmd_token, &args);
+                            let full_text = first.to_string();
+                            self.history.record_local_submission(&full_text);
+                            self.set_next_history_override(full_text);
+                            return (InputResult::Submitted(final_text), true);
+                        }
+                    }
+                    // Otherwise, record literal text in local (in-session) history
                     self.history.record_local_submission(&text);
                 }
                 // Do not clear attached_images here; ChatWidget drains them via take_recent_submission_images().
@@ -1176,9 +1211,18 @@ impl ChatComposer {
 
     pub(crate) fn set_custom_prompts(&mut self, prompts: Vec<CustomPrompt>) {
         self.custom_prompts = prompts.clone();
+        self.custom_prompts_loaded = true;
         if let ActivePopup::Command(popup) = &mut self.active_popup {
             popup.set_prompts(prompts);
         }
+    }
+
+    pub(crate) fn set_next_history_override(&mut self, text: String) {
+        self.next_history_override = Some(text);
+    }
+
+    pub(crate) fn take_next_history_override(&mut self) -> Option<String> {
+        self.next_history_override.take()
     }
 
     /// Extract positional arguments from a first-line string that may contain
@@ -1219,7 +1263,7 @@ impl ChatComposer {
                 // Try $0..$9
                 if i + 1 < bytes.len() {
                     let d = bytes[i + 1];
-                    if (b'0'..=b'9').contains(&d) {
+                    if d.is_ascii_digit() {
                         if d == b'0' {
                             out.push_str(prompt_name);
                         } else {
@@ -1239,8 +1283,13 @@ impl ChatComposer {
                 out.push('$');
                 i += 1;
             } else {
-                out.push(bytes[i] as char);
-                i += 1;
+                // Advance over a full UTF-8 character instead of a single byte.
+                if let Some(ch) = template[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
             }
         }
         out
@@ -2625,5 +2674,25 @@ mod tests {
             InputResult::Submitted("A[X][$2][$9] end".to_string()),
             result
         );
+    }
+
+    #[test]
+    fn substitute_prompt_args_preserves_utf8_and_expands_tokens() {
+        // Non-ASCII characters should remain intact after substitution.
+        let template = "안녕하세요 세계 — $0 — $1 — $ARGUMENTS — 끝";
+        let prompt_name = "테스트명";
+        let args = vec!["첫째".to_string(), "둘째".to_string()];
+        let out = ChatComposer::substitute_prompt_args(template, prompt_name, &args);
+        assert_eq!(out, "안녕하세요 세계 — 테스트명 — 첫째 — 첫째 둘째 — 끝");
+    }
+
+    #[test]
+    fn substitute_prompt_args_preserves_literal_when_missing() {
+        // When arguments are missing, $ARGUMENTS and $9 should be preserved literally.
+        let template = "Привет мир $ARGUMENTS $9";
+        let prompt_name = "имя";
+        let args: Vec<String> = vec![];
+        let out = ChatComposer::substitute_prompt_args(template, prompt_name, &args);
+        assert_eq!(out, "Привет мир $ARGUMENTS $9");
     }
 }
